@@ -1,0 +1,20 @@
+[Unit]
+Description=Second screen on an Android tablet (wayvnc on a Hyprland headless output)
+After=graphical-session.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Environment=PAD_MODE=wifi
+Environment=WVNC_PORT=53317
+Environment=PAD_GEOM=2048x1536@60
+Environment=PAD_SCALE=1
+Environment=PAD_FPS=60
+ExecStartPre=%h/.local/bin/pad-screen prepare
+ExecStart=%h/.local/bin/pad-screen serve
+Restart=always
+RestartSec=2
+TimeoutStopSec=5
+
+[Install]
+WantedBy=graphical-session.target

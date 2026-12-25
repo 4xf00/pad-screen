@@ -1,0 +1,366 @@
+#!/usr/bin/env bash
+# pad-screen - Xiaomi Mi Pad 1 (mocha) as a real second display for this Hyprland session.
+#
+#   pad-screen start | stop | status        day to day
+#   pad-screen prepare                      create/repair the headless output (systemd ExecStartPre)
+#   pad-screen serve                        run wayvnc in the foreground (systemd ExecStart)
+#   pad-screen guard                        keep the output alive (systemd timer)
+#   pad-screen install | uninstall          write / remove the systemd user units
+#
+# Transport is chosen by PAD_MODE:
+#   wifi (default)  wayvnc listens on 0.0.0.0:$WVNC_PORT    (53317, already allowed by ufw)
+#   usb             wayvnc listens on 127.0.0.1:$WVNC_PORT  (5900) + adb reverse
+set -uo pipefail
+
+ADB=${ADB:-$HOME/.local/opt/platform-tools/adb}
+WVNC_DIR=${WVNC_DIR:-$HOME/.local/opt/wayvnc}
+PY=${PY:-python3}
+
+MODE=${PAD_MODE:-wifi}
+GEOM=${PAD_GEOM:-2048x1536@60}
+SCALE=${PAD_SCALE:-1}
+FPS=${PAD_FPS:-60}
+GEOMWH=${GEOM%@*}
+
+if [ "$MODE" = usb ]; then DEF_PORT=5900; DEF_BIND=127.0.0.1; else DEF_PORT=53317; DEF_BIND=0.0.0.0; fi
+PORT=${WVNC_PORT:-$DEF_PORT}
+BIND=${PAD_BIND:-$DEF_BIND}
+
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-1}
+export XDG_SESSION_TYPE=wayland
+export LD_LIBRARY_PATH=$WVNC_DIR/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+
+STATE=$XDG_RUNTIME_DIR/pad-screen.out
+UNIT_DIR=$HOME/.config/systemd/user
+SIG=""
+
+die() { echo "pad-screen: $*" >&2; exit 1; }
+
+pick_sig() {
+  local d s
+  if [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] &&
+     HYPRLAND_INSTANCE_SIGNATURE=$HYPRLAND_INSTANCE_SIGNATURE hyprctl monitors -j >/dev/null 2>&1; then
+    echo "$HYPRLAND_INSTANCE_SIGNATURE"; return 0
+  fi
+  for d in "$XDG_RUNTIME_DIR"/hypr/*/; do
+    [ -d "$d" ] || continue
+    s=$(basename "$d")
+    if HYPRLAND_INSTANCE_SIGNATURE=$s hyprctl monitors -j >/dev/null 2>&1; then
+      echo "$s"; return 0
+    fi
+  done
+  return 1
+}
+
+hl() { HYPRLAND_INSTANCE_SIGNATURE=$SIG hyprctl "$@"; }
+
+monitors() {
+  hl monitors -j | $PY -c 'import json,sys;print("\n".join(m["name"] for m in json.load(sys.stdin)))'
+}
+
+lan_ip() {
+  ip -4 -o addr show scope global 2>/dev/null |
+    awk '{print $2" "$4}' |
+    grep -vE '^(tailscale|docker|virbr|br-|veth|tun|tap|zt|wg)' |
+    awk '{print $2}' | cut -d/ -f1 | head -1
+}
+
+# snapshot the real monitors so a newly created headless output cannot drag them around
+snapshot_real() {
+  hl monitors -j | $PY -c '
+import json,sys
+for m in json.load(sys.stdin):
+    if m["name"].startswith("HEADLESS-"): continue
+    r=("%.2f"%m["refreshRate"]).rstrip("0").rstrip(".")
+    print("%s|%dx%d@%s|%s|%dx%d" % (m["name"], m["width"], m["height"], r, m["scale"], m["x"], m["y"]))
+'
+}
+
+restore_real() {
+  local line n mode sc pos
+  [ -n "${1:-}" ] || return 0
+  while IFS='|' read -r n mode sc pos; do
+    [ -n "$n" ] || continue
+    hl eval "hl.monitor({ output = '$n', mode = '$mode', position = '$pos', scale = $sc })" >/dev/null 2>&1
+  done <<< "$1"
+}
+
+gem_state_dummy() { :; }
+
+geom_state() {  # prints ok | bad | missing for the given output
+  hl monitors -j | $PY -c '
+import json,sys
+out,want,wantscale=sys.argv[1],sys.argv[2],float(sys.argv[3])
+for m in json.load(sys.stdin):
+    if m["name"]!=out: continue
+    good = "%dx%d"%(m["width"],m["height"])==want and abs(m["scale"]-wantscale)<0.01
+    print("ok" if good else "bad"); break
+else:
+    print("missing")
+' "$1" "$GEOMWH" "$SCALE"
+}
+
+assert_geom() {
+  hl eval "hl.monitor({ output = '$1', mode = '$GEOM', position = 'auto', scale = $SCALE })" >/dev/null 2>&1
+}
+
+create_out() {
+  local before after n new=""
+  before=$(monitors)
+  hl output create headless >/dev/null 2>&1 || return 1
+  sleep 1
+  after=$(monitors)
+  for n in $after; do
+    printf '%s\n' "$before" | grep -qx "$n" || new=$n
+  done
+  [ -n "$new" ] || return 1
+  printf '%s\n' "$new" > "$STATE"
+  printf '%s\n' "$new"
+}
+
+# Drop Omarchy's saved per-monitor entries for the virtual outputs. The panel
+# saves a scale for every output it sees; a later reload re-applies it,
+# Hyprland rebuilds the headless output and wayvnc dies with "selected output
+# went away" -> the VNC session drops.
+strip_headless_state() {
+  local f
+  for f in "$HOME/.local/state/omarchy/monitors/settings" \
+           "$HOME/.local/state/omarchy/monitors/workspaces"; do
+    [ -f "$f" ] || continue
+    grep -q HEADLESS "$f" 2>/dev/null || continue
+    cp -a "$f" "$f.bak.padscreen" 2>/dev/null || true
+    grep -v HEADLESS "$f" > "$f.tmp" 2>/dev/null && mv -f "$f.tmp" "$f"
+  done
+}
+
+# Pin the headless output's geometry in the user's Hyprland config, so a reload
+# (Omarchy's monitor panel, hotplug, ...) re-applies the right mode instead of a
+# stale saved scale that resizes the output and kills wayvnc.
+pin_block() {
+  local out=$1 cfg=$HOME/.config/hypr/monitors.lua
+  [ -f "$cfg" ] || return 0
+  $PY - "$cfg" "$out" "$GEOM" "$SCALE" <<'PYEOF'
+import re, sys, pathlib
+cfg, out, geom, scale = sys.argv[1:5]
+p = pathlib.Path(cfg)
+text = p.read_text()
+block = ("-- pad-screen:begin\n"
+         "hl.monitor({ output = \"%s\", mode = \"%s\", position = \"auto\", scale = %s })\n"
+         "-- pad-screen:end" % (out, geom, scale))
+pat = re.compile(r"-- pad-screen:begin.*?-- pad-screen:end", re.S)
+text = pat.sub(block, text) if pat.search(text) else text.rstrip("\n") + "\n\n" + block + "\n"
+p.write_text(text)
+print("pinned %s in %s" % (out, cfg))
+PYEOF
+}
+
+# ensure: 0 = output present, 3 = had to create it, 1 = cannot.
+# Never re-applies a monitor rule to a live output: that makes Hyprland rebuild
+# the output and kill the running wayvnc session.
+ensure() {
+  local out snap
+  out=$(cat "$STATE" 2>/dev/null || true)
+  if [ -n "$out" ] && monitors | grep -qx "$out"; then
+    echo "$out"
+    return 0
+  fi
+  snap=$(snapshot_real)
+  out=$(create_out) || return 1
+  assert_geom "$out"
+  restore_real "$snap"
+  echo "$out"
+  return 3
+}
+
+do_prepare() {
+  SIG=$(pick_sig) || die "no live Hyprland instance yet"
+  local out
+  strip_headless_state
+  out=$(ensure) || true
+  [ -n "$out" ] || die "could not create a headless output"
+  pin_block "$out" >/dev/null 2>&1 || true
+  echo "output $out (${GEOM}, scale ${SCALE})"
+  return 0
+}
+
+do_serve() {
+  local out
+  out=$(cat "$STATE" 2>/dev/null || true)
+  [ -n "$out" ] || die "no prepared output"
+  [ -x "$WVNC_DIR/usr/bin/wayvnc" ] || die "wayvnc missing at $WVNC_DIR"
+  exec "$WVNC_DIR/usr/bin/wayvnc" -o "$out" -f "$FPS" -L info "$BIND" "$PORT"
+}
+
+do_guard() {
+  systemctl --user is-active --quiet pad-screen.service || exit 0
+  SIG=$(pick_sig) || exit 0
+  # Omarchy's monitor panel rewrites its saved settings for every output it sees;
+  # re-strip ours so a later reload cannot resize the headless output.
+  strip_headless_state
+  local out rc
+  out=$(ensure); rc=$?
+  if [ $rc -eq 3 ]; then
+    echo "output changed -> $out, restarting wayvnc"
+    systemctl --user try-restart pad-screen.service
+  fi
+  exit 0
+}
+
+unit_service() {
+  cat > "$UNIT_DIR/pad-screen.service" <<EOF
+[Unit]
+Description=Mi Pad 1 second screen (wayvnc on a Hyprland headless output)
+After=graphical-session.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Environment=PAD_MODE=$MODE
+Environment=WVNC_PORT=$PORT
+Environment=PAD_GEOM=$GEOM
+Environment=PAD_SCALE=$SCALE
+Environment=PAD_FPS=$FPS
+ExecStartPre=%h/.local/bin/pad-screen prepare
+ExecStart=%h/.local/bin/pad-screen serve
+Restart=always
+RestartSec=2
+TimeoutStopSec=5
+
+[Install]
+WantedBy=graphical-session.target
+EOF
+}
+
+unit_guard() {
+  cat > "$UNIT_DIR/pad-screen-guard.service" <<EOF
+[Unit]
+Description=Keep the Mi Pad headless output present and correctly sized
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+Environment=PAD_MODE=$MODE
+Environment=PAD_GEOM=$GEOM
+Environment=PAD_SCALE=$SCALE
+ExecStart=%h/.local/bin/pad-screen guard
+EOF
+  cat > "$UNIT_DIR/pad-screen-guard.timer" <<EOF
+[Unit]
+Description=Periodic check of the Mi Pad headless output
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+EOF
+}
+
+do_install() {
+  mkdir -p "$UNIT_DIR"
+  unit_service
+  unit_guard
+  systemctl --user daemon-reload
+  systemctl --user enable pad-screen.service pad-screen-guard.timer >/dev/null 2>&1
+  pkill -x wayvnc 2>/dev/null || true
+  if [ -x "$ADB" ]; then "$ADB" reverse --remove tcp:5900 >/dev/null 2>&1 || true; fi
+  sleep 1
+  systemctl --user restart pad-screen.service
+  systemctl --user restart pad-screen-guard.timer
+  sleep 2
+  echo "units   : $UNIT_DIR/pad-screen.service, pad-screen-guard.timer"
+  echo "enabled : boot + Hyprland session"
+  do_status
+}
+
+do_uninstall() {
+  systemctl --user disable --now pad-screen.service pad-screen-guard.timer >/dev/null 2>&1 || true
+  rm -f "$UNIT_DIR/pad-screen.service" "$UNIT_DIR/pad-screen-guard.service" "$UNIT_DIR/pad-screen-guard.timer"
+  systemctl --user daemon-reload
+  echo "units removed"
+}
+
+do_start() {
+  if [ ! -f "$UNIT_DIR/pad-screen.service" ]; then do_install >/dev/null; fi
+  systemctl --user enable pad-screen.service pad-screen-guard.timer >/dev/null 2>&1 || true
+  systemctl --user start pad-screen.service pad-screen-guard.timer
+  sleep 1
+  if [ -x "$ADB" ] && "$ADB" devices 2>/dev/null | grep -qw device; then
+    local uri
+    if [ "$MODE" = usb ]; then
+      "$ADB" reverse tcp:$PORT tcp:$PORT >/dev/null 2>&1
+      uri="vnc://127.0.0.1:$PORT"
+    else
+      uri="vnc://$(lan_ip):$PORT"
+    fi
+    "$ADB" shell am start -a android.intent.action.VIEW -d "$uri" >/dev/null 2>&1 || true
+    echo "pad     : opened $uri"
+  else
+    echo "pad     : no adb device; open AVNC on vnc://$(lan_ip):$PORT"
+  fi
+  do_status
+}
+
+do_stop() {
+  systemctl --user stop pad-screen.service pad-screen-guard.timer 2>/dev/null || true
+  pkill -x wayvnc 2>/dev/null || true
+  if SIG=$(pick_sig); then
+    local out
+    out=$(cat "$STATE" 2>/dev/null || true)
+    if [ -n "$out" ]; then hl output remove "$out" >/dev/null 2>&1 || true; fi
+  fi
+  if [ -x "$ADB" ]; then "$ADB" reverse --remove tcp:5900 >/dev/null 2>&1 || true; fi
+  rm -f "$STATE"
+  echo "stopped (wayvnc, headless output, adb reverse)"
+}
+
+do_status() {
+  echo "mode    : $MODE ($BIND:$PORT)"
+  if SIG=$(pick_sig); then
+    echo "== monitors"
+    hl monitors -j | $PY -c 'import json,sys
+for m in json.load(sys.stdin):
+    print("  %-12s %dx%d @%.0f scale %s ws %s" % (m["name"], m["width"], m["height"], m["refreshRate"], m["scale"], m["activeWorkspace"]["name"]))'
+  else
+    echo "== monitors : no live Hyprland instance"
+  fi
+  echo "== service"
+  printf '  %-8s %s\n' active "$(systemctl --user is-active pad-screen.service 2>/dev/null)"
+  printf '  %-8s %s\n' enabled "$(systemctl --user is-enabled pad-screen.service 2>/dev/null)"
+  pgrep -a wayvnc | sed 's/^/  /' || echo "  wayvnc: not running"
+  ss -ltn 2>/dev/null | grep ":$PORT " | sed 's/^/  listen: /' || echo "  listen: no"
+  echo "== rfb"
+  $PY - "$BIND" "$PORT" <<'PY'
+import socket, sys
+host = sys.argv[1]
+if host in ("0.0.0.0", "::", ""): host = "127.0.0.1"
+try:
+    s = socket.create_connection((host, int(sys.argv[2])), timeout=4)
+    print("  banner:", s.recv(16).strip().decode())
+    s.close()
+except Exception as e:
+    print("  no VNC server:", e)
+PY
+  echo "== client"
+  echo "  pad uri: vnc://$(lan_ip):$PORT"
+  if [ -x "$ADB" ] && "$ADB" devices 2>/dev/null | grep -qw device; then
+    "$ADB" devices | tail -n +2 | sed 's/^/  adb: /'
+  else
+    echo "  adb: no device (wifi mode does not need it)"
+  fi
+}
+
+case "${1:-status}" in
+  prepare)   do_prepare ;;
+  serve)     do_serve ;;
+  guard)     do_guard ;;
+  start)     do_start ;;
+  stop)      do_stop ;;
+  status)    do_status ;;
+  install)   do_install ;;
+  uninstall) do_uninstall ;;
+  *) echo "usage: pad-screen {start|stop|status|install|uninstall|prepare|serve|guard}" >&2; exit 2 ;;
+esac

@@ -1,0 +1,10 @@
+[Unit]
+Description=Keep the second-screen headless output present
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+Environment=PAD_MODE=wifi
+Environment=PAD_GEOM=2048x1536@60
+Environment=PAD_SCALE=1
+ExecStart=%h/.local/bin/pad-screen guard

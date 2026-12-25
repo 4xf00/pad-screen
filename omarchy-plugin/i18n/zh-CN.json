@@ -1,6 +1,12 @@
 {
-  "tooltip.on": "平板副屏：已连接（点击断开）",
-  "tooltip.off": "平板副屏：已关闭（点击开启）",
-  "tooltip.extend": "平板为扩展桌面（点击切换镜像）",
-  "tooltip.mirror": "平板正在镜像本屏（点击切换扩展）"
+  "tooltip.on": "平板副屏：已连接（点击打开控制）",
+  "tooltip.off": "平板副屏：已关闭（点击打开控制）",
+  "card.title": "平板副屏",
+  "card.connected": "已通过 VNC 连接",
+  "card.disconnected": "未运行",
+  "card.turnOn": "开启",
+  "card.turnOff": "关闭",
+  "card.mode": "显示模式",
+  "card.extend": "扩展",
+  "card.mirror": "镜像"
 }

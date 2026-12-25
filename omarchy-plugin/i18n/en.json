@@ -1,6 +1,12 @@
 {
-  "tooltip.on": "Tablet screen: connected (click to disconnect)",
-  "tooltip.off": "Tablet screen: off (click to start)",
-  "tooltip.extend": "Tablet shows an extended desktop (click to mirror)",
-  "tooltip.mirror": "Tablet mirrors this screen (click to extend)"
+  "tooltip.on": "Tablet screen: connected (click for controls)",
+  "tooltip.off": "Tablet screen: off (click for controls)",
+  "card.title": "Tablet screen",
+  "card.connected": "Connected over VNC",
+  "card.disconnected": "Not running",
+  "card.turnOn": "Turn on",
+  "card.turnOff": "Turn off",
+  "card.mode": "Display mode",
+  "card.extend": "Extend",
+  "card.mirror": "Mirror"
 }

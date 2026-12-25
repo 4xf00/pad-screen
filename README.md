@@ -148,10 +148,13 @@ enough).
 
 ## Omarchy bar widget (optional)
 
-`omarchy-plugin/` is a two-icon bar widget:
+`omarchy-plugin/` is a single-icon bar widget that opens a control card:
 
-- **left** — tablet screen on/off (`pad-screen toggle`), lit when connected
-- **right** — extend/mirror switch (`pad-screen view toggle`), lit when mirroring
+- **icon** — lit while the tablet is connected. Left click opens the card;
+  right click is a shortcut for on/off.
+- **card** — a `PopupCard` with **Turn on / Turn off** and the **Extend /
+  Mirror** switch (the mode buttons are disabled while the screen is off).
+  Clicking anywhere outside dismisses it.
 
 ```bash
 mkdir -p ~/.config/omarchy/plugins/yllw.pad-screen
@@ -159,6 +162,10 @@ cp -r omarchy-plugin/. ~/.config/omarchy/plugins/yllw.pad-screen/
 omarchy plugin validate ~/.config/omarchy/plugins/yllw.pad-screen
 omarchy bar put yllw.pad-screen --section right
 ```
+
+The card is its own popup window, so `omarchy agent look plugin` (which renders
+only the bar strip) shows the icon but not the card — click the icon in the real
+bar to test it.
 
 State is read from `$XDG_RUNTIME_DIR/pad-screen.state`, a small JSON file that
 `pad-screen` rewrites on every transition — including the ones systemd makes on

@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "yllw.pad-screen",
+  "name": "Pad Screen",
+  "version": "1.0.0",
+  "author": "yllw",
+  "description": "Toggle the tablet second screen (AVNC) and switch it between extended and mirrored desktop",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Pad Screen",
+    "description": "Toggle the tablet second screen (AVNC) and switch it between extend and mirror",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

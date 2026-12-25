@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # pad-screen - Xiaomi Mi Pad 1 (mocha) as a real second display for this Hyprland session.
 #
-#   pad-screen start | stop | status        day to day
+#   pad-screen start | stop | toggle | status   day to day
+#   pad-screen view [extend|mirror|toggle]      what the tablet shows
+#   pad-screen state                            machine-readable state (bar widget)
 #   pad-screen prepare                      create/repair the headless output (systemd ExecStartPre)
 #   pad-screen serve                        run wayvnc in the foreground (systemd ExecStart)
 #   pad-screen guard                        keep the output alive (systemd timer)
@@ -32,6 +34,8 @@ export XDG_SESSION_TYPE=wayland
 export LD_LIBRARY_PATH=$WVNC_DIR/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 
 STATE=$XDG_RUNTIME_DIR/pad-screen.out
+VIEW_STATE=$XDG_RUNTIME_DIR/pad-screen.view
+STATE_FILE=$XDG_RUNTIME_DIR/pad-screen.state
 UNIT_DIR=$HOME/.config/systemd/user
 SIG=""
 
@@ -66,6 +70,37 @@ lan_ip() {
     awk '{print $2}' | cut -d/ -f1 | head -1
 }
 
+# What the tablet shows:
+#   extend  a Hyprland headless output of its own (a real second desktop)
+#   mirror  the physical screen, captured directly
+# Hyprland's own mirror= drops the virtual output and wayvnc dies with it, so
+# mirroring is done by pointing wayvnc at the physical output instead.
+view_get() { cat "$VIEW_STATE" 2>/dev/null || printf '%s\n' "${PAD_VIEW:-extend}"; }
+
+# The first physical output, i.e. the screen to mirror.
+real_output() {
+  hl monitors -j | $PY -c 'import json,sys
+for m in json.load(sys.stdin):
+    if not m["name"].startswith("HEADLESS-"):
+        print(m["name"]); break'
+}
+
+# State the bar widget reads. Written on every transition, including the ones
+# systemd makes on its own (ExecStartPre, ExecStopPost).
+state_write() {
+  local active=no out view
+  systemctl --user is-active --quiet pad-screen.service 2>/dev/null && active=yes
+  view=$(view_get)
+  out=$(cat "$STATE" 2>/dev/null || true)
+  $PY - "$STATE_FILE" "$active" "$view" "$out" "$GEOM" "$PORT" "$MODE" <<'PYEOF'
+import json, sys
+path, active, view, out, geom, port, mode = sys.argv[1:8]
+json.dump({"active": active == "yes", "view": view, "output": out,
+           "geom": geom, "port": int(port), "mode": mode},
+          open(path, "w"))
+PYEOF
+}
+
 # snapshot the real monitors so a newly created headless output cannot drag them around
 snapshot_real() {
   hl monitors -j | $PY -c '
@@ -84,21 +119,6 @@ restore_real() {
     [ -n "$n" ] || continue
     hl eval "hl.monitor({ output = '$n', mode = '$mode', position = '$pos', scale = $sc })" >/dev/null 2>&1
   done <<< "$1"
-}
-
-gem_state_dummy() { :; }
-
-geom_state() {  # prints ok | bad | missing for the given output
-  hl monitors -j | $PY -c '
-import json,sys
-out,want,wantscale=sys.argv[1],sys.argv[2],float(sys.argv[3])
-for m in json.load(sys.stdin):
-    if m["name"]!=out: continue
-    good = "%dx%d"%(m["width"],m["height"])==want and abs(m["scale"]-wantscale)<0.01
-    print("ok" if good else "bad"); break
-else:
-    print("missing")
-' "$1" "$GEOMWH" "$SCALE"
 }
 
 assert_geom() {
@@ -155,12 +175,27 @@ print("pinned %s in %s" % (out, cfg))
 PYEOF
 }
 
+remove_headless() {
+  local m
+  for m in $(monitors); do
+    case "$m" in
+      HEADLESS-*) hl output remove "$m" >/dev/null 2>&1 || true ;;
+    esac
+  done
+}
+
 # ensure: 0 = output present, 3 = had to create it, 1 = cannot.
 # Never re-applies a monitor rule to a live output: that makes Hyprland rebuild
 # the output and kill the running wayvnc session.
 ensure() {
   local out snap
   out=$(cat "$STATE" 2>/dev/null || true)
+  # Mirror mode leaves a physical output name in STATE; only a HEADLESS-* one
+  # counts as the tablet's own desktop.
+  case "$out" in
+    HEADLESS-*) ;;
+    *) out="" ;;
+  esac
   if [ -n "$out" ] && monitors | grep -qx "$out"; then
     echo "$out"
     return 0
@@ -175,11 +210,25 @@ ensure() {
 
 do_prepare() {
   SIG=$(pick_sig) || die "no live Hyprland instance yet"
-  local out
+  local out view
+  view=$(view_get)
+
+  if [ "$view" = mirror ]; then
+    out=$(real_output)
+    [ -n "$out" ] || die "no physical output to mirror"
+    # An idle headless output next to a mirror only adds an empty workspace.
+    remove_headless
+    printf '%s\n' "$out" > "$STATE"
+    state_write
+    echo "output $out (mirroring the physical screen)"
+    return 0
+  fi
+
   strip_headless_state
   out=$(ensure) || true
   [ -n "$out" ] || die "could not create a headless output"
   pin_block "$out" >/dev/null 2>&1 || true
+  state_write
   echo "output $out (${GEOM}, scale ${SCALE})"
   return 0
 }
@@ -195,10 +244,22 @@ do_serve() {
 do_guard() {
   systemctl --user is-active --quiet pad-screen.service || exit 0
   SIG=$(pick_sig) || exit 0
+
+  local view out rc
+  view=$(view_get)
+
+  if [ "$view" = mirror ]; then
+    out=$(cat "$STATE" 2>/dev/null || true)
+    if [ -z "$out" ] || ! monitors | grep -qx "$out"; then
+      echo "mirror source gone -> $out, restarting wayvnc"
+      systemctl --user try-restart pad-screen.service
+    fi
+    exit 0
+  fi
+
   # Omarchy's monitor panel rewrites its saved settings for every output it sees;
   # re-strip ours so a later reload cannot resize the headless output.
   strip_headless_state
-  local out rc
   out=$(ensure); rc=$?
   if [ $rc -eq 3 ]; then
     echo "output changed -> $out, restarting wayvnc"
@@ -223,6 +284,7 @@ Environment=PAD_SCALE=$SCALE
 Environment=PAD_FPS=$FPS
 ExecStartPre=%h/.local/bin/pad-screen prepare
 ExecStart=%h/.local/bin/pad-screen serve
+ExecStopPost=%h/.local/bin/pad-screen state
 Restart=always
 RestartSec=2
 TimeoutStopSec=5
@@ -288,19 +350,8 @@ do_start() {
   systemctl --user enable pad-screen.service pad-screen-guard.timer >/dev/null 2>&1 || true
   systemctl --user start pad-screen.service pad-screen-guard.timer
   sleep 1
-  if [ -x "$ADB" ] && "$ADB" devices 2>/dev/null | grep -qw device; then
-    local uri
-    if [ "$MODE" = usb ]; then
-      "$ADB" reverse tcp:$PORT tcp:$PORT >/dev/null 2>&1
-      uri="vnc://127.0.0.1:$PORT"
-    else
-      uri="vnc://$(lan_ip):$PORT"
-    fi
-    "$ADB" shell am start -a android.intent.action.VIEW -d "$uri" >/dev/null 2>&1 || true
-    echo "pad     : opened $uri"
-  else
-    echo "pad     : no adb device; open AVNC on vnc://$(lan_ip):$PORT"
-  fi
+  open_pad
+  state_write
   do_status
 }
 
@@ -314,11 +365,64 @@ do_stop() {
   fi
   if [ -x "$ADB" ]; then "$ADB" reverse --remove tcp:5900 >/dev/null 2>&1 || true; fi
   rm -f "$STATE"
+  state_write
   echo "stopped (wayvnc, headless output, adb reverse)"
+}
+
+do_toggle() {
+  if systemctl --user is-active --quiet pad-screen.service; then
+    do_stop
+  else
+    do_start
+  fi
+}
+
+# Point the tablet's AVNC at this host, over USB when adb has a device.
+open_pad() {
+  if [ -x "$ADB" ] && "$ADB" devices 2>/dev/null | grep -qw device; then
+    local uri
+    if [ "$MODE" = usb ]; then
+      "$ADB" reverse tcp:$PORT tcp:$PORT >/dev/null 2>&1
+      uri="vnc://127.0.0.1:$PORT"
+    else
+      uri="vnc://$(lan_ip):$PORT"
+    fi
+    "$ADB" shell am start -a android.intent.action.VIEW -d "$uri" >/dev/null 2>&1 || true
+    echo "pad     : opened $uri"
+  else
+    echo "pad     : no adb device; open AVNC on vnc://$(lan_ip):$PORT"
+  fi
+}
+
+do_view() {
+  local want=${1:-toggle}
+  case "$want" in
+    extend|mirror) ;;
+    toggle|"") if [ "$(view_get)" = mirror ]; then want=extend; else want=mirror; fi ;;
+    *) die "usage: pad-screen view [extend|mirror|toggle]" ;;
+  esac
+
+  printf '%s\n' "$want" > "$VIEW_STATE"
+  if systemctl --user is-active --quiet pad-screen.service; then
+    # Switching back to extend must not inherit the physical name the mirror
+    # session left in STATE.
+    [ "$want" = extend ] && rm -f "$STATE"
+    systemctl --user restart pad-screen.service >/dev/null 2>&1
+    # wayvnc needs a moment before the next client finds the port again.
+    local i
+    for i in $(seq 1 20); do
+      ss -ltn 2>/dev/null | grep -q ":$PORT " && break
+      sleep 0.2
+    done
+    open_pad >/dev/null 2>&1 || true
+  fi
+  state_write
+  echo "$want"
 }
 
 do_status() {
   echo "mode    : $MODE ($BIND:$PORT)"
+  echo "view    : $(view_get)"
   if SIG=$(pick_sig); then
     echo "== monitors"
     hl monitors -j | $PY -c 'import json,sys
@@ -359,8 +463,11 @@ case "${1:-status}" in
   guard)     do_guard ;;
   start)     do_start ;;
   stop)      do_stop ;;
+  toggle)    do_toggle ;;
+  view)      do_view "${2:-toggle}" ;;
+  state)     state_write; cat "$STATE_FILE" 2>/dev/null; echo ;;
   status)    do_status ;;
   install)   do_install ;;
   uninstall) do_uninstall ;;
-  *) echo "usage: pad-screen {start|stop|status|install|uninstall|prepare|serve|guard}" >&2; exit 2 ;;
+  *) echo "usage: pad-screen {start|stop|toggle|status|view|state|install|uninstall|prepare|serve|guard}" >&2; exit 2 ;;
 esac

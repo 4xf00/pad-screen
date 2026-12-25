@@ -1,0 +1,6 @@
+{
+  "tooltip.on": "Tablet screen: connected (click to disconnect)",
+  "tooltip.off": "Tablet screen: off (click to start)",
+  "tooltip.extend": "Tablet shows an extended desktop (click to mirror)",
+  "tooltip.mirror": "Tablet mirrors this screen (click to extend)"
+}

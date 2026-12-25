@@ -1,7 +1,9 @@
 # pad-screen
 
 Use an old Android tablet as a **real second monitor** for a Hyprland / Omarchy
-desktop — over Wi-Fi or a USB cable, no root, no kernel modules, no EVDI.
+desktop — over Wi-Fi or a USB cable, no root, no kernel modules, no EVDI. It can
+show an **extended** desktop or a **mirror** of your screen, and there is an
+optional Omarchy bar widget to toggle both.
 
 Tested with a Xiaomi Mi Pad 1 (`mocha`, Tegra K1, Android 7.1.2, LineageOS,
 armeabi-v7a) on Omarchy (Hyprland 0.57) driving an Intel NUC.
@@ -18,8 +20,9 @@ armeabi-v7a) on Omarchy (Hyprland 0.57) driving an Intel NUC.
                                                                    └──────────┘
 ```
 
-The tablet is **not** mirrored — Hyprland creates an extra virtual output, so you
-can drag windows onto it and use it as extra desktop space.
+In `extend` mode the tablet is **not** mirrored — Hyprland creates an extra
+virtual output, so you can drag windows onto it and use it as extra desktop
+space. In `mirror` mode wayvnc captures the physical screen instead.
 
 ## Why this stack
 
@@ -38,10 +41,11 @@ extra display on wlroots without a kernel driver.
 
 | File | Purpose |
 |---|---|
-| `pad-screen` | main script: `start / stop / status / install / uninstall` plus the internal `prepare / serve / guard` used by systemd |
-| `systemd/pad-screen.service` | runs `wayvnc` on the headless output, `Restart=always` |
+| `pad-screen` | main script: `start / stop / toggle / status / view / state` plus the internal `prepare / serve / guard` used by systemd |
+| `systemd/pad-screen.service` | runs `wayvnc` on the headless output, `Restart=always`, and writes state from `ExecStartPre` / `ExecStopPost` |
 | `systemd/pad-screen-guard.service` + `.timer` | every 60 s: re-create the output if it vanished, strip stale monitor state |
 | `install-wayvnc.sh` | unpacks `wayvnc` + `neatvnc` + `aml` into `~/.local/opt/wayvnc` (no `pacman -S`, no sudo) |
+| `omarchy-plugin/` | optional Omarchy bar widget: one icon switches the tablet on/off, one switches extend/mirror |
 
 ## Requirements
 
@@ -74,9 +78,15 @@ cd pad-screen
 
 ./install-wayvnc.sh                      # only if wayvnc is not already installed
 install -Dm755 pad-screen ~/.local/bin/pad-screen
+
+pad-screen install                       # writes and enables the systemd user units
+```
+
+Or copy the units by hand:
+
+```bash
 mkdir -p ~/.config/systemd/user
 cp systemd/pad-screen*.service systemd/pad-screen*.timer ~/.config/systemd/user/
-
 systemctl --user daemon-reload
 systemctl --user enable --now pad-screen.service pad-screen-guard.timer
 ```
@@ -100,10 +110,15 @@ Then on the tablet, add a server in AVNC:
 ## Usage
 
 ```bash
-pad-screen status     # monitors, service state, listener, RFB banner, tablet URI
-pad-screen stop       # stop always, remove the headless output
-pad-screen start      # start again (and auto-open AVNC on the tablet if adb is up)
-pad-screen uninstall  # remove the systemd units
+pad-screen status      # monitors, view, service state, listener, RFB banner, tablet URI
+pad-screen toggle      # turn the tablet screen on / off
+pad-screen start       # start (and auto-open AVNC on the tablet if adb is up)
+pad-screen stop        # stop and remove the headless output
+pad-screen view        # print the current view (extend | mirror)
+pad-screen view mirror # switch the tablet to a mirror of the physical screen
+pad-screen view extend # switch back to an extended desktop
+pad-screen state       # machine-readable JSON (used by the bar widget)
+pad-screen uninstall   # remove the systemd units
 ```
 
 Configuration is via environment variables (set them in the unit's
@@ -116,6 +131,39 @@ Configuration is via environment variables (set them in the unit's
 | `PAD_SCALE` | `1` | output scale |
 | `PAD_FPS` | `60` | wayvnc frame-rate cap (drop to `30` if the tablet's CPU decoder struggles) |
 | `WVNC_PORT` | `53317` / `5900` | listen port |
+| `PAD_VIEW` | `extend` | initial view when no view state file exists |
+
+### Extend vs mirror
+
+- **extend** — a Hyprland headless output of its own. Real extra desktop space;
+  drag windows onto it.
+- **mirror** — wayvnc captures the physical output directly.
+
+Mirroring is done by pointing wayvnc at the physical output, **not** with
+Hyprland's `mirror = "DP-2"` monitor rule. That rule makes Hyprland remove the
+headless output, which kills the running wayvnc session with
+`Selected output went away`. Switching views restarts `pad-screen.service`, so
+the tablet reconnects (AVNC's auto-reconnect or a click on the session is
+enough).
+
+## Omarchy bar widget (optional)
+
+`omarchy-plugin/` is a two-icon bar widget:
+
+- **left** — tablet screen on/off (`pad-screen toggle`), lit when connected
+- **right** — extend/mirror switch (`pad-screen view toggle`), lit when mirroring
+
+```bash
+mkdir -p ~/.config/omarchy/plugins/yllw.pad-screen
+cp -r omarchy-plugin/. ~/.config/omarchy/plugins/yllw.pad-screen/
+omarchy plugin validate ~/.config/omarchy/plugins/yllw.pad-screen
+omarchy bar put yllw.pad-screen --section right
+```
+
+State is read from `$XDG_RUNTIME_DIR/pad-screen.state`, a small JSON file that
+`pad-screen` rewrites on every transition — including the ones systemd makes on
+its own (`ExecStartPre`, `ExecStopPost`) — so the widget follows reality instead
+of guessing. Saving any file in the plugin folder reloads it.
 
 ## The disconnect bug (read this before filing issues)
 
@@ -171,9 +219,9 @@ as fatal.
    Hyprland rebuild the output and kills the running wayvnc. `ensure()` only
    applies geometry when it has just *created* the output.
 
-Verified: two consecutive `hyprctl reload`s leave `HEADLESS-4` at 2048×1536/1
-with an unchanged wayvnc PID, and zero `source went away` events afterwards
-(previously 4 in 20 minutes).
+Verified: two consecutive `hyprctl reload`s leave the headless output at
+2048×1536/1 with an unchanged wayvnc PID, and zero `source went away` events
+afterwards (previously 4 in 20 minutes).
 
 **Also worth knowing:** the tablet's own screen timeout looks exactly like a
 disconnect (AVNC keeps the session but the screen is off / lock screen is on
@@ -198,6 +246,9 @@ adb shell svc power stayon true    # keep awake while charging
 - **Hyprland-specific** — relies on `hyprctl output create headless` and the
   Omarchy Lua config wrapper. Porting to Sway/KDE would need a different
   virtual-output mechanism (and probably root for EVDI).
+- **Mirror mode captures pixels, it is not a display clone** — the tablet sees
+  the physical screen's output, so its own resolution does not change your
+  desktop. Switching views briefly drops the VNC session.
 
 ## Troubleshooting
 
@@ -208,13 +259,16 @@ adb shell svc power stayon true    # keep awake while charging
 | Connects then drops every few minutes | `journalctl --user -u pad-screen.service \| grep 'went away'` — stale Omarchy monitor state; see above |
 | Black screen, no cursor | tablet screen asleep/locked: `adb shell svc power stayon true` |
 | Empty desktop, no windows | the headless output has its own workspace — drag a window over |
+| Switched to extend, still mirroring | `pad-screen state` — `output` should be `HEADLESS-*`; if it names the physical screen, run `pad-screen view extend` again |
 | `wayvnc missing` | run `./install-wayvnc.sh` |
 | Output name keeps changing (`HEADLESS-3` → `-4`) | normal after a recreate; `pad-screen` rewrites the pinned block automatically |
+| Bar widget does nothing | `pad-screen state` must print JSON; the widget reads `$XDG_RUNTIME_DIR/pad-screen.state` |
 
 Diagnostics:
 
 ```bash
 pad-screen status
+pad-screen state
 journalctl --user -u pad-screen.service -f
 hyprctl monitors -j | jq -r '.[] | "\(.name) \(.width)x\(.height) scale=\(.scale)"'
 ```

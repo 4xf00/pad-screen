@@ -93,7 +93,9 @@ BarWidget {
     anchors.fill: parent
     bar: root.bar
     text: root.running ? "\u{F0119}" : "\u{F04F6}"
-    active: root.running
+    // No active tint: the two glyphs already tell the states apart, and the
+    // bar keeps a single colour in every state.
+    active: false
     tooltipText: root.running ? strings.t("tooltip.on") : strings.t("tooltip.off")
     onPressed: function(mouseButton) {
       // Right click is the old one-click shortcut for on/off; left opens the card.
